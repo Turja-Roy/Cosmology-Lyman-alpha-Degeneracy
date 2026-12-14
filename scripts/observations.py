@@ -36,6 +36,16 @@ MW_LINES = [1190.42, 1193.29, 1199.55, 1200.22, 1200.71, 1206.50, 1238.82, 1242.
 # Milky Way Lyman-alpha is damped: its wings swallow everything near 1216 A.
 MW_LYA_TROUGH = (1208.0, 1226.0)
 
+# Apparent column density per unit velocity, N_a(v) = AOD_CONST tau_a(v) / (f lambda[A]) in
+# cm^-2 (km/s)^-1 (Savage & Sembach 1991, eq. 8).
+AOD_CONST = 3.768e14
+LYA_F = 0.4164
+
+# Stacked apparent column profiles: velocity grid about the system centre [km/s] and the
+# log N_a bins they are averaged in.
+PROFILE_V = np.arange(-200.0, 200.0 + 1e-9, 5.0)
+PROFILE_BINS = ((13.0, 13.5), (13.5, 14.0), (14.0, 14.5))
+
 
 def load_spectrum(path):
     """Read a three-column spectrum: wavelength [A], normalised flux, 1 sigma error."""
@@ -217,6 +227,67 @@ def equivalent_widths(wave, flux, err, good, n_sigma=2.0, min_pixels=2):
     return (np.array([r['ew'] for r in recs]), np.array([r['z'] for r in recs]))
 
 
+def system_properties(wave, flux, err, lam0=LYA, f=LYA_F, sat_nsigma=2.0, sat_tau=2.0):
+    """Equivalent width and apparent optical depth (AOD) column of one absorber window.
+
+    tau_a = ln(1 / F) per pixel (Savage & Sembach 1991). A pixel below 1 sigma carries no
+    measurement of its depth, so it counts at F = sigma and N_a becomes a lower limit;
+    `saturated` flags any pixel below sat_nsigma sigma or tau_a above sat_tau. Pixels above
+    the continuum keep their negative tau_a, so noise averages out of the sum rather than
+    biasing it. dv90 is the velocity span of the central 90% of the integrated tau_a
+    (Prochaska & Wolfe 1997); `profile` is N_a(v) / N_a on PROFILE_V about the
+    tau_a-weighted centre, zero outside the window.
+    """
+    dv = velocity_width(wave)
+    dlam = np.gradient(wave)
+    f_eff = np.maximum(flux, err)
+    tau = -np.log(f_eff)
+    w = np.clip(tau, 0.0, None)
+    centre = np.average(wave, weights=w + 1e-12)
+    z = centre / lam0 - 1.0
+    v = (wave / centre - 1.0) * C_KMS
+
+    k = AOD_CONST / (f * lam0)
+    integral = np.sum(tau * dv)
+    na = k * integral
+    na_err = k * np.sqrt(np.sum((err / f_eff * dv) ** 2))
+
+    cum = np.cumsum(w * dv)
+    if cum[-1] > 0:
+        v5, v95 = np.interp([0.05 * cum[-1], 0.95 * cum[-1]], cum, v)
+        dv90 = v95 - v5
+    else:
+        dv90 = np.nan
+    profile = (np.interp(PROFILE_V, v, tau / integral, left=0.0, right=0.0)
+               if integral > 0 else np.zeros(PROFILE_V.size))
+
+    return {
+        'z': z,
+        'lam_lo': float(wave[0]),
+        'lam_hi': float(wave[-1]),
+        'ew': 1e3 * np.sum((1.0 - flux) * dlam) / (1 + z),                # rest-frame, mA
+        'ew_err': 1e3 * np.sqrt(np.sum((err * dlam) ** 2)) / (1 + z),
+        'logNa': np.log10(na) if na > 0 else np.nan,
+        'logNa_err': na_err / (na * np.log(10.0)) if na > 0 else np.nan,
+        'tau_a_max': float(tau.max()),
+        'saturated': int((flux < sat_nsigma * err).any() or tau.max() > sat_tau),
+        'dv90': dv90,
+        'profile': profile,
+    }
+
+
+def profile_sums(systems):
+    """Per PROFILE_BINS bin of log N_a: how many systems, and the sum of their profiles."""
+    n = np.zeros(len(PROFILE_BINS))
+    s = np.zeros((len(PROFILE_BINS), PROFILE_V.size))
+    for r in systems:
+        for k, (lo, hi) in enumerate(PROFILE_BINS):
+            if lo <= r['logNa'] < hi:
+                n[k] += 1
+                s[k] += r['profile']
+    return n, s
+
+
 def gap_lengths(wave, flux, err, good, n_sigma=2.0, min_pixels=2):
     """Velocity lengths [km/s] of the transmitted stretches between absorbers."""
     runs = find_absorbers(wave, flux, err, good, n_sigma, min_pixels)
@@ -370,7 +441,6 @@ def add_noise(flux, wave, sigma, continuum_error=0.0, rng=None):
 
 
 # Native COS FUV dispersion [A per detector pixel], the unit the STScI LSF tables are in.
-# ponytail: nominal per grating; cenwaves differ by <1%. Read DISPTAB COEFF if that matters.
 COS_DISPERSION = {'G130M': 0.00997, 'G160M': 0.01223}
 
 
@@ -495,6 +565,34 @@ def self_test():
     assert slices and all(a.stop <= b.start for a, b in zip(slices, slices[1:]))
     rows = chunk_statistics(wave, flux, err, good, dv_chunk)
     assert all(abs(r['tau_eff']) < 1e-9 for r in rows)
+
+    # AOD of a resolved, unsaturated Gaussian line returns its column, its EW and the
+    # central-90% width 2 * 1.645 * b / sqrt(2); its profile integrates to one.
+    lam_c, b_line, tau0 = LYA * 1.07, 25.0, 0.5
+    wave = np.arange(lam_c - 2.0, lam_c + 2.0, 0.01)
+    v_line = (wave / lam_c - 1.0) * C_KMS
+    line = np.exp(-tau0 * np.exp(-(v_line / b_line) ** 2))
+    tiny = np.full_like(wave, 1e-4)
+    r = system_properties(wave, line, tiny)
+    n_true = AOD_CONST / (LYA_F * LYA) * tau0 * b_line * np.sqrt(np.pi)
+    assert abs(10 ** r['logNa'] / n_true - 1) < 0.01, (r['logNa'], np.log10(n_true))
+    ew_true = 1e3 * np.sum(1 - line) * 0.01 / 1.07
+    assert abs(r['ew'] / ew_true - 1) < 1e-6 and abs(r['z'] - 0.07) < 1e-5
+    assert abs(r['dv90'] - 2 * 1.6449 * b_line / np.sqrt(2)) < 2.0, r['dv90']
+    assert abs(r['profile'].sum() * (PROFILE_V[1] - PROFILE_V[0]) - 1) < 0.02
+    assert r['saturated'] == 0
+
+    # A black core is flagged and its column is only a lower limit.
+    black = np.exp(-50.0 * np.exp(-(v_line / b_line) ** 2))
+    noisy = np.full_like(wave, 0.05)
+    r = system_properties(wave, black, noisy)
+    assert r['saturated'] == 1 and 10 ** r['logNa'] < 0.2 * (100.0 * n_true)
+
+    n_bin, s_bin = profile_sums([{'logNa': 13.2, 'profile': np.ones(PROFILE_V.size)},
+                                 {'logNa': 13.7, 'profile': np.ones(PROFILE_V.size)},
+                                 {'logNa': 13.3, 'profile': np.ones(PROFILE_V.size)},
+                                 {'logNa': np.nan, 'profile': np.ones(PROFILE_V.size)}])
+    assert n_bin.tolist() == [2, 1, 0] and np.allclose(s_bin[0], 2.0)
 
     # cos.list parsing: padding pairs dropped, windows kept, z_em read.
     import tempfile

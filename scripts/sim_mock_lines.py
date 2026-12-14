@@ -24,11 +24,26 @@ template's own error array.
 Output is one CSV of components per rung, with the same columns as the observed VPFIT
 catalogue, and one CSV of per-mock summaries including the pixel flux histogram.
 
+Systems. Each fitting window found on the template's clean pixels, and touching none of its
+masked ones, is one system: its equivalent width, apparent optical depth (AOD) column N_a,
+saturation flag and dv90 (observations.system_properties) go to mock_systems_snr-<rung>.csv,
+and per mock the summed N_a(v) / N_a profiles in log N_a bins go to
+mock_profiles_snr-<rung>.csv. Clean pixels are the template's usable pixels minus everything
+her VPFIT fit identifies that a mock cannot contain (contamination_mask); the observed side
+is measured on the same pixels by scripts/ex_snr_plots.py.
+
+--no-fit rebuilds the mocks without Voigt fitting and writes only the systems files. Mocks
+are deterministic in --seed, so the rebuilt spectra are the ones the existing catalogue
+measured; their summaries are checked against mock_sightlines_snr-<rung>.csv and nothing is
+written if any differs. --save-spectra keeps each mock's flux and sigma on the template's
+usable pixels in mock_spectra_snr-<rung>.npz.
+
     python scripts/sim_mock_lines.py \\
         spectra/IllustrisTNG/EX/EX_0/camel_lya_lya_h_spectra_snap_0{76,78,80,82,84,86,88,90}_n10000.hdf5 \\
         --n 255 --snr data --snr 10 --workers 48 --out output/obs/mock_lines/IllustrisTNG/EX_0
 
     python scripts/sim_mock_lines.py SPECTRA.hdf5 ... --uvb match --out .../uvb_match
+    python scripts/sim_mock_lines.py SPECTRA.hdf5 ... --no-fit --save-spectra --out <same dir>
     python scripts/sim_mock_lines.py --self-test
 """
 
@@ -46,7 +61,8 @@ from scipy.optimize import brentq
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import observations as obs                                       # noqa: E402
 import voigt_fit                                                 # noqa: E402
-from vpfit_catalog import parse_all                              # noqa: E402
+from obs_tau_breakdown import METAL_REST                         # noqa: E402
+from vpfit_catalog import normalise_ion, parse_all               # noqa: E402
 
 FIELDS = ['sightline', 'template', 'mock', 'snr', 'ion', 'ion_key',
           'z', 'z_err', 'b', 'b_err', 'logN', 'logN_err',
@@ -54,6 +70,21 @@ FIELDS = ['sightline', 'template', 'mock', 'snr', 'ion', 'ion_key',
 
 SIGHTLINE_FIELDS = ['template', 'mock', 'snr', 'ew_sum', 'ew_median',
                     'n_absorbers', 'tau_eff', 'n_good', 'n_components', 'flux_counts']
+
+SYSTEM_FIELDS = ['template', 'mock', 'snr', 'z', 'lam_lo', 'lam_hi', 'ew', 'ew_err',
+                 'logNa', 'logNa_err', 'tau_a_max', 'saturated', 'dv90']
+
+PROFILE_KEYS = [f'{lo:.1f}-{hi:.1f}' for lo, hi in obs.PROFILE_BINS]
+PROFILE_FIELDS = (['template', 'mock', 'snr'] + [f'n_{k}' for k in PROFILE_KEYS]
+                  + [f'prof_{k}' for k in PROFILE_KEYS])
+
+# Higher Lyman lines of H I: (rest wavelength, f lambda relative to Lyman-alpha). Her H I
+# components put these into the Lyman-alpha forest of lower redshift, where a mock has none.
+LYMAN_HIGHER = [(1025.7222, 0.1603), (972.5368, 0.0557)]
+# Masked where the line's central optical depth reaches this; weaker ones are lost in noise.
+LYMAN_TAU_MIN = 0.1
+# Half-width of every contamination mask: 3 b, but at least this [km/s].
+MASK_HALFWIDTH_MIN = 50.0
 
 # Pixel flux histogram written per mock, so flux PDFs and CDFs are rebuilt without spectra.
 FLUX_EDGES = np.linspace(-0.2, 1.4, 161)
@@ -126,18 +157,46 @@ def load_templates(pattern, cos_list_path, z_max=Z_MAX):
         else:
             good = np.isfinite(err) & (err > 0)
         good &= wave <= voigt_fit.LYA * (1 + z_max)
-        regions = [r for r in parse_all(fit)[0]
+        all_regions, components = parse_all(fit)
+        regions = [r for r in all_regions
                    if LSF_NAME.search(r['lsf']) and np.isfinite(r['wave_lo'])]
         if good.sum() < 200 or len(regions) < 2:
             print(f'skip template {name}: {good.sum()} usable pixels, {len(regions)} LSF regions')
             continue
         out.append({'name': name, 'fit': fit, 'wave': wave, 'flux': flux, 'err': err,
-                    'good': good,
+                    'good': good, 'clean': good & contamination_mask(wave, components),
                     'z': float(np.median(wave[good])) / voigt_fit.LYA - 1.0,
                     'snr_resel': float(np.median(flux[good] / err[good])
                                        * np.sqrt(obs.pixels_per_resel(wave, RESEL_KMS))),
                     'regions': regions})
     return out
+
+
+def contamination_mask(wave, components):
+    """True where her fit identifies nothing a Lyman-alpha-only mock cannot contain.
+
+    Masked, +-max(3 b, MASK_HALFWIDTH_MIN) km/s: every metal component (Galactic ones
+    included) at each transition of its ion; components whose ion has no tabulated
+    wavelengths, unidentified ones included, over the fitted region they were read in; and
+    the Lyman-beta and -gamma of each H I component wherever that line reaches LYMAN_TAU_MIN.
+    """
+    keep = np.ones(wave.size, dtype=bool)
+    for c in components:
+        half = max(3.0 * c['b'], MASK_HALFWIDTH_MIN)
+        key = normalise_ion(c['ion'])
+        if key == 'HI':
+            tau0 = voigt_fit.TAU_PREFACTOR * 10.0 ** c['logN'] / max(c['b'], 1.0)
+            lams = [lam for lam, ratio in LYMAN_HIGHER if ratio * tau0 >= LYMAN_TAU_MIN]
+        elif key in METAL_REST:
+            lams = METAL_REST[key]
+        else:
+            if np.isfinite(c['region_lo']) and np.isfinite(c['region_hi']):
+                keep &= (wave < c['region_lo']) | (wave > c['region_hi'])
+            continue
+        for lam in lams:
+            centre = lam * (1 + c['z'])
+            keep &= np.abs(wave - centre) / centre * voigt_fit.C_KMS > half
+    return keep
 
 
 def _nearest(sorted_x, values):
@@ -318,9 +377,24 @@ def measure_mock(wave, flux, sigma, good, fwhm_kms=17.0, template=None):
     return rows
 
 
+def measure_systems(wave, flux, sigma, clean):
+    """observations.system_properties of every fitting window on the clean pixels that
+    touches no masked pixel; a window cut by a mask has a truncated EW and N_a."""
+    return [obs.system_properties(wave[lo:hi], flux[lo:hi], sigma[lo:hi])
+            for lo, hi in fitting_windows(wave, flux, sigma, clean) if clean[lo:hi].all()]
+
+
+def profile_row(systems):
+    """One mock's stacked-profile sums, as written to mock_profiles_snr-<rung>.csv."""
+    n, s = obs.profile_sums(systems)
+    row = {f'n_{k}': int(v) for k, v in zip(PROFILE_KEYS, n)}
+    row.update({f'prof_{k}': ' '.join(f'{x:.5g}' for x in v) for k, v in zip(PROFILE_KEYS, s)})
+    return row
+
+
 def _one_mock(job):
     """One mock sightline observed the way one real template sightline was. For Pool."""
-    itemplate, snr, continuum_error, seed = job
+    itemplate, snr, continuum_error, seed, fit, save = job
     t = _TEMPLATES[itemplate]
     rng = np.random.default_rng(seed)
     wave, err, good = t['wave'], t['err'], t['good']
@@ -333,7 +407,7 @@ def _one_mock(job):
                                                       NOISE_FLOOR)
     flux, sigma = obs.add_noise(flux, wave, sigma, continuum_error, rng)
 
-    rows = measure_mock(wave, flux, sigma, good, t['fwhm'], t)
+    rows = measure_mock(wave, flux, sigma, good, t['fwhm'], t) if fit else []
     snaps = snapshot_index([r['z'] for r in rows]) if rows else []
     for r, k in zip(rows, snaps):
         r.update({'sightline': f"mock{seed}", 'template': t['name'], 'mock': seed,
@@ -349,7 +423,13 @@ def _one_mock(job):
                'n_absorbers': int(len(ew)), 'tau_eff': float(obs.tau_eff(flux, good)),
                'n_good': int(good.sum()), 'n_components': len(rows),
                'flux_counts': ' '.join(map(str, counts))}
-    return rows, summary
+
+    systems = measure_systems(wave, flux, sigma, t['clean'])
+    ids = {'template': t['name'], 'mock': seed, 'snr': snr}
+    for s in systems:
+        s.update(ids)
+    spectrum = (flux[good].astype(np.float32), sigma[good].astype(np.float32)) if save else None
+    return rows, summary, systems, {**ids, **profile_row(systems)}, spectrum
 
 
 def snap_label(path):
@@ -391,8 +471,34 @@ def match_uvb(mean_flux_obs, n_rows=500):
         print(f'  snap {p[3]}: observed tau_eff {target:.4f} -> uvb factor {p[4]:.3f}')
 
 
+def write_rows(path, fields, rows):
+    with open(path, 'w', newline='') as fh:
+        w = csv.DictWriter(fh, fieldnames=fields, extrasaction='ignore')
+        w.writeheader()
+        w.writerows(rows)
+    print(f'  written: {path}')
+
+
+def catalogue_mismatches(path, per_sightline):
+    """How many rebuilt mocks differ from the summaries the catalogue at `path` was written
+    with: the same mocks give the same flux histogram, absorber count, EW sum and tau_eff."""
+    with open(path) as fh:
+        old = {r['mock']: r for r in csv.DictReader(fh)}
+    if len(old) != len(per_sightline):
+        return len(per_sightline)
+    bad = 0
+    for s in per_sightline:
+        o = old.get(str(s['mock']))
+        same = (o is not None and o['flux_counts'] == s['flux_counts']
+                and int(o['n_absorbers']) == s['n_absorbers']
+                and np.isclose(float(o['ew_sum']), s['ew_sum'], rtol=1e-9)
+                and np.isclose(float(o['tau_eff']), s['tau_eff'], rtol=1e-9, equal_nan=True))
+        bad += not same
+    return bad
+
+
 def run(spectra_paths, templates, n_mocks, snrs, uvb='1.0', continuum_error=0.0, workers=1,
-        seed=0, out_dir=None, tau_path='tau/H/1/1215', pool=None):
+        seed=0, out_dir=None, tau_path='tau/H/1/1215', pool=None, fit=True, save_spectra=False):
     rng = np.random.default_rng(seed)
     if isinstance(spectra_paths, (str, Path)):
         spectra_paths = [spectra_paths]
@@ -421,8 +527,8 @@ def run(spectra_paths, templates, n_mocks, snrs, uvb='1.0', continuum_error=0.0,
 
     summary = {}
     for snr in snrs:
-        jobs = [(i % len(templates), snr, continuum_error, int(seed) * 100000 + i)
-                for i in range(n_mocks)]
+        jobs = [(i % len(templates), snr, continuum_error, int(seed) * 100000 + i, fit,
+                 save_spectra) for i in range(n_mocks)]
 
         if workers > 1:
             import multiprocessing
@@ -432,26 +538,43 @@ def run(spectra_paths, templates, n_mocks, snrs, uvb='1.0', continuum_error=0.0,
                 batches = workpool.map(_one_mock, jobs, chunksize=1)
         else:
             batches = [_one_mock(j) for j in jobs]
-        rows = [r for batch, _ in batches for r in batch]
-        per_sightline = [s for _, s in batches]
+        rows = [r for b in batches for r in b[0]]
+        per_sightline = [b[1] for b in batches]
+        systems = [s for b in batches for s in b[2]]
+        profiles = [b[3] for b in batches]
 
-        summary[snr] = _summarise(rows, snr, n_mocks)
-        if out_dir:
-            out = Path(out_dir)
-            out.mkdir(parents=True, exist_ok=True)
-            path = out / f'mock_lines_snr-{snr}.csv'
-            with open(path, 'w', newline='') as fh:
-                w = csv.DictWriter(fh, fieldnames=FIELDS, extrasaction='ignore')
-                w.writeheader()
-                w.writerows(rows)
-            print(f'  written: {path}')
-
-            path = out / f'mock_sightlines_snr-{snr}.csv'
-            with open(path, 'w', newline='') as fh:
-                w = csv.DictWriter(fh, fieldnames=SIGHTLINE_FIELDS, extrasaction='ignore')
-                w.writeheader()
-                w.writerows(per_sightline)
-            print(f'  written: {path}')
+        n_sat = sum(s['saturated'] for s in systems)
+        print(f'  S/N {str(snr):<5} {len(systems):5d} systems, {len(systems) / n_mocks:5.1f} '
+              f'per sightline, {n_sat} saturated')
+        if fit:
+            summary[snr] = _summarise(rows, snr, n_mocks)
+        if not out_dir:
+            continue
+        out = Path(out_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        if fit:
+            write_rows(out / f'mock_lines_snr-{snr}.csv', FIELDS, rows)
+            write_rows(out / f'mock_sightlines_snr-{snr}.csv', SIGHTLINE_FIELDS, per_sightline)
+        else:
+            ref = out / f'mock_sightlines_snr-{snr}.csv'
+            if not ref.exists():
+                print(f'  {ref} not found: the rebuilt mocks cannot be checked against a '
+                      'catalogue')
+            elif (bad := catalogue_mismatches(ref, per_sightline)):
+                raise SystemExit(f'{ref}: {bad} of {n_mocks} rebuilt mocks differ from the '
+                                 'catalogue (other spectra, seed, pool or code?); nothing written')
+            else:
+                print(f'  all {n_mocks} rebuilt mocks match {ref.name}')
+        write_rows(out / f'mock_systems_snr-{snr}.csv', SYSTEM_FIELDS, systems)
+        write_rows(out / f'mock_profiles_snr-{snr}.csv', PROFILE_FIELDS, profiles)
+        if save_spectra:
+            flux = [b[4][0] for b in batches]
+            path = out / f'mock_spectra_snr-{snr}.npz'
+            np.savez(path, template=[p['template'] for p in per_sightline],
+                     mock=[p['mock'] for p in per_sightline],
+                     offsets=np.cumsum([0] + [f.size for f in flux]),
+                     flux=np.concatenate(flux), sigma=np.concatenate([b[4][1] for b in batches]))
+            print(f'  written: {path} (flux, sigma on each template\'s usable pixels)')
     return summary
 
 
@@ -544,15 +667,55 @@ def self_test():
     # or a field added on one side and not the other is silently dropped at write time.
     _TAU = [[tau_block, 0.05, 0.1, '086', 1.0]]
     _TEMPLATES = [template]
-    rows, per_sightline = _one_mock((0, 'data', 0.0, 7))
+    template['clean'] = good
+    rows, per_sightline, systems, profile, spectrum = _one_mock((0, 'data', 0.0, 7, True, True))
     assert set(SIGHTLINE_FIELDS) <= set(per_sightline), \
         set(SIGHTLINE_FIELDS) - set(per_sightline)
     assert per_sightline['n_components'] == len(rows)
     assert per_sightline['ew_sum'] >= 0.0 and per_sightline['n_good'] == int(good.sum())
     assert sum(map(int, per_sightline['flux_counts'].split())) <= good.sum()
-    rows, per_sightline = _one_mock((0, '20', 0.0, 8))
+    assert all(set(SYSTEM_FIELDS) <= set(r) for r in systems)
+    assert set(PROFILE_FIELDS) <= set(profile) and spectrum[0].size == good.sum()
+
+    # Without the fit the mock is the same spectrum: same summary, same systems, no lines.
+    bare = _one_mock((0, 'data', 0.0, 7, False, False))
+    assert bare[0] == [] and bare[4] is None
+    assert np.array_equal([r['logNa'] for r in bare[2]], [r['logNa'] for r in systems],
+                          equal_nan=True)
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        ref = Path(tmp) / 'ref.csv'
+        write_rows(ref, SIGHTLINE_FIELDS, [per_sightline])
+        assert catalogue_mismatches(ref, [bare[1]]) == 0
+        assert catalogue_mismatches(ref, [{**bare[1], 'n_absorbers': -1}]) == 1
+    rows, per_sightline, *_ = _one_mock((0, '20', 0.0, 8, True, False))
     assert per_sightline['n_good'] == int(good.sum())
     _TAU, _TEMPLATES = [], []
+
+    # Systems: a window cut by a mask is dropped rather than measured truncated.
+    sys_all = measure_systems(wave, flux, sigma, good)
+    assert len(sys_all) == 2, len(sys_all)
+    cut = good.copy()
+    cut[windows[0][0] + 3] = False
+    assert len(measure_systems(wave, flux, sigma, cut)) == 1
+    assert profile_row(sys_all)[f'n_{PROFILE_KEYS[1]}'] + \
+        profile_row(sys_all)[f'n_{PROFILE_KEYS[2]}'] == 2   # log N_a ~ 14
+
+    # Contamination: a metal at each of its transitions, H I at its Lyman-beta only once the
+    # line is strong enough, an untabulated ion over its fitted region.
+    w = np.arange(1200.0, 1500.0, 0.01)
+    comp = {'b': 10.0, 'unidentified': False, 'region_lo': np.nan, 'region_hi': np.nan}
+    keep = contamination_mask(w, [{**comp, 'ion': 'SiIV', 'z': 0.0, 'logN': 13.0}])
+    at = lambda lam: keep[np.argmin(np.abs(w - lam))]
+    assert not at(1393.76) and not at(1402.77) and at(1300.0)
+    z_hi = 1300.0 / 1025.7222 - 1
+    keep = contamination_mask(w, [{**comp, 'ion': 'H I', 'z': z_hi, 'logN': 12.5, 'b': 30.0}])
+    assert keep.all()
+    keep = contamination_mask(w, [{**comp, 'ion': 'H I', 'z': z_hi, 'logN': 14.5, 'b': 30.0}])
+    assert not at(1300.0) and at(1300.0 * (1 + 100.0 / voigt_fit.C_KMS))
+    keep = contamination_mask(w, [{**comp, 'ion': '??', 'z': 0.1, 'logN': 13.0,
+                                   'unidentified': True, 'region_lo': 1400.0, 'region_hi': 1401.0}])
+    assert not at(1400.5) and at(1399.9) and at(1401.1)
 
     # Two lines closer than the merge distance are one window, because a blend has to be
     # fitted together rather than as two independent regions.
@@ -590,6 +753,11 @@ def main():
     p.add_argument('--workers', type=int, default=1)
     p.add_argument('--seed', type=int, default=0)
     p.add_argument('--out', default=None)
+    p.add_argument('--no-fit', action='store_true',
+                   help='rebuild the mocks without Voigt fitting and write only the systems '
+                        'files, after checking them against the catalogue in --out')
+    p.add_argument('--save-spectra', action='store_true',
+                   help="keep each mock's flux and sigma in mock_spectra_snr-<rung>.npz")
     p.add_argument('--self-test', action='store_true')
     args = p.parse_args()
 
@@ -616,8 +784,12 @@ def main():
         fwhm = (above[-1] - above[0] + 1) * disp / waves[j] * voigt_fit.C_KMS
         print(f'COS LSF {path.name}: FWHM {fwhm:.1f} km/s at {waves[j]:.0f} A')
 
+    for t in templates:
+        lost = 1 - t['clean'].sum() / max(t['good'].sum(), 1)
+        print(f"{t['name']}: contamination mask removes {lost:.1%} of the usable pixels")
     run(args.spectra, templates, args.n, snrs, args.uvb, args.continuum_error,
-        args.workers, args.seed, args.out, args.tau_path, args.pool)
+        args.workers, args.seed, args.out, args.tau_path, args.pool, not args.no_fit,
+        args.save_spectra)
     return 0
 
 
